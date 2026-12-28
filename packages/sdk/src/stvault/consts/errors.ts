@@ -15,6 +15,11 @@ export const VAULT_ERROR_REASON = {
    * vault, so it does not control this one.
    */
   DASHBOARD_NOT_BELONG_TO_VAULT: 'DASHBOARD_NOT_BELONG_TO_VAULT',
+  /**
+   * The Dashboard points at the vault, but the VaultFactory did not deploy it
+   * together with this vault.
+   */
+  DASHBOARD_NOT_FROM_FACTORY: 'DASHBOARD_NOT_FROM_FACTORY',
 } as const;
 
 export type VaultErrorReason =

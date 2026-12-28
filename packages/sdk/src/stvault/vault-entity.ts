@@ -1,4 +1,9 @@
-import { encodeFunctionData, isAddressEqual, zeroAddress } from 'viem';
+import {
+  encodeFunctionData,
+  getContract,
+  isAddressEqual,
+  zeroAddress,
+} from 'viem';
 import type { Address, Hash, GetContractReturnType, WalletClient } from 'viem';
 import {
   CommonTransactionProps,
@@ -27,7 +32,9 @@ import {
   DashboardAbi,
   Multicall3AbiUtils,
   StakingVaultAbi,
+  VaultFactoryAbi,
 } from './abi/index.js';
+import { isFactoryPair } from './utils/factory-pair.js';
 import { Cache, ErrorHandler, Logger } from '../common/decorators/index.js';
 
 import { getVaultReport } from './utils/report.js';
@@ -874,6 +881,45 @@ export class LidoSDKVaultEntity extends BusModule {
   }
 
   /**
+   * Whether the VaultFactory (or one of its predecessors) deployed
+   * `dashboardAddress` together with this vault.
+   */
+  @Logger('Utils:')
+  @ErrorHandler()
+  public async isDashboardCreatedByFactory(
+    dashboardAddress: Address,
+    props?: BlockNumberProps,
+  ): Promise<boolean> {
+    const blockNumber = props?.blockNumber;
+    const currentFactory = await this.bus.contracts.getContractVaultFactory();
+    let factory: Address = currentFactory.address;
+
+    while (factory !== zeroAddress) {
+      const [nonce, previousFactory] = await Promise.all([
+        this.bus.core.publicClient.getTransactionCount({
+          address: factory,
+          blockNumber,
+        }),
+        (factory === currentFactory.address
+          ? currentFactory
+          : getContract({
+              address: factory,
+              abi: VaultFactoryAbi,
+              client: this.bus.core.publicClient,
+            })
+        ).read.PREVIOUS_FACTORY({ blockNumber }),
+      ]);
+
+      if (isFactoryPair(factory, nonce, this.vaultAddress, dashboardAddress)) {
+        return true;
+      }
+      factory = previousFactory;
+    }
+
+    return false;
+  }
+
+  /**
    * Throws unless `dashboardAddress` is the Dashboard of this vault. No-op when
    * the caller opted out via `skipDashboardCheck` — such consumers handle the
    * mismatch themselves (see `isDashboardBelongsToVault`) and must not pay for
@@ -892,7 +938,19 @@ export class LidoSDKVaultEntity extends BusModule {
     if (
       await this.isDashboardBelongsToVault(dashboardAddress, { blockNumber })
     ) {
-      return;
+      if (
+        await this.isDashboardCreatedByFactory(dashboardAddress, {
+          blockNumber,
+        })
+      ) {
+        return;
+      }
+
+      throw this.bus.core.error({
+        code: ERROR_CODE.NOT_SUPPORTED,
+        reason: VAULT_ERROR_REASON.DASHBOARD_NOT_FROM_FACTORY,
+        message: 'Dashboard was not deployed by VaultFactory for this vault',
+      });
     }
 
     throw this.bus.core.error({
