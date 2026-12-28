@@ -1,3 +1,4 @@
+import { getContractAddress } from 'viem';
 import { describe, test, expect, vi } from 'vitest';
 import { isAddressEqual, zeroAddress, type Address } from 'viem';
 import { LidoSDKVaultEntity } from '../vault-entity.js';
@@ -202,8 +203,10 @@ describe('LidoSDKVaultEntity.calculateOverview', () => {
 // exposing the contracts and the publicClient.getCode it reads.
 
 const HUB_ADDRESS = '0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' as Address;
-const DASHBOARD_ADDRESS = '0xCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC' as Address;
-const PENDING_DASHBOARD = '0xDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD' as Address;
+const DASHBOARD_ADDRESS =
+  '0xCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC' as Address;
+const PENDING_DASHBOARD =
+  '0xDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD' as Address;
 const EOA_ADDRESS = '0xEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE' as Address;
 const DASHBOARD_IMPL = '0x1111111111111111111111111111111111111111' as Address;
 
@@ -227,6 +230,7 @@ type StubOptions = {
    */
   stakingVaultOf?: Record<string, Address>;
   skipDashboardCheck?: boolean;
+  createdByFactory?: boolean;
 };
 
 const makeDashboardEntity = (opts: StubOptions) => {
@@ -307,6 +311,10 @@ const makeDashboardEntity = (opts: StubOptions) => {
     vaultAddress: VAULT_ADDRESS,
     skipDashboardCheck: opts.skipDashboardCheck ?? true,
   });
+  // covered on its own below, the fixture addresses are not factory-derived
+  const createdByFactory = vi
+    .spyOn(entity, 'isDashboardCreatedByFactory')
+    .mockResolvedValue(opts.createdByFactory ?? true);
 
   return {
     entity,
@@ -319,6 +327,7 @@ const makeDashboardEntity = (opts: StubOptions) => {
       dashboardImpl,
       stakingVault,
       getContractVaultDashboard,
+      createdByFactory,
     },
   };
 };
@@ -356,9 +365,7 @@ describe('LidoSDKVaultEntity.getDashboardAddress', () => {
       dashboards: [PENDING_DASHBOARD],
     });
 
-    await expect(entity.getDashboardAddress()).resolves.toBe(
-      PENDING_DASHBOARD,
-    );
+    await expect(entity.getDashboardAddress()).resolves.toBe(PENDING_DASHBOARD);
     expect(mocks.pendingOwner).toHaveBeenCalledTimes(1);
   });
 
@@ -536,9 +543,7 @@ describe('LidoSDKVaultEntity.isDashboardBelongsToVault', () => {
 });
 
 /** Resolves the SDKError a failing resolution rejects with. */
-const captureError = async (
-  entity: LidoSDKVaultEntity,
-): Promise<SDKError> => {
+const captureError = async (entity: LidoSDKVaultEntity): Promise<SDKError> => {
   const result = await entity.getDashboardAddress().then(
     () => null,
     (error: unknown) => error,
@@ -676,5 +681,89 @@ describe('LidoSDKVaultEntity.getDashboardAddress linkage enforcement', () => {
     });
 
     await expect(entity.getDashboardAddress()).resolves.toBe(DASHBOARD_ADDRESS);
+  });
+});
+
+describe('LidoSDKVaultEntity.getDashboardAddress factory origin', () => {
+  test('strict: rejects a Dashboard the factory did not deploy', async () => {
+    const { entity } = makeDashboardEntity({
+      skipDashboardCheck: false,
+      isVaultConnected: true,
+      vaultOwner: HUB_ADDRESS,
+      vaultConnectionOwner: DASHBOARD_ADDRESS,
+      createdByFactory: false,
+      dashboards: [DASHBOARD_ADDRESS],
+    });
+
+    await expect(entity.getDashboardAddress()).rejects.toMatchObject({
+      reason: VAULT_ERROR_REASON.DASHBOARD_NOT_FROM_FACTORY,
+    });
+  });
+
+  test('skipDashboardCheck: does not check the origin', async () => {
+    const { entity, mocks } = makeDashboardEntity({
+      skipDashboardCheck: true,
+      isVaultConnected: true,
+      vaultOwner: HUB_ADDRESS,
+      vaultConnectionOwner: DASHBOARD_ADDRESS,
+      createdByFactory: false,
+      dashboards: [DASHBOARD_ADDRESS],
+    });
+
+    await entity.getDashboardAddress();
+    expect(mocks.createdByFactory).not.toHaveBeenCalled();
+  });
+});
+
+describe('LidoSDKVaultEntity.isDashboardCreatedByFactory', () => {
+  const factory = '0x1111111111111111111111111111111111111111';
+  const oldFactory = '0x2222222222222222222222222222222222222222';
+  const at = (nonce: number, from: Address = factory) =>
+    getContractAddress({ from, nonce: BigInt(nonce) });
+
+  // two vaults created per factory: nonces 1-4 are used, the next one is 5
+  const makeEntity = (vaultAddress: Address, previous: Address) => {
+    const getTransactionCount = vi.fn(async () => 5);
+    const readContract = vi.fn(async () => zeroAddress);
+    const bus = {
+      core: {
+        logMode: 'none',
+        publicClient: { getTransactionCount, readContract },
+      },
+      contracts: {
+        getContractVaultFactory: async () => ({
+          address: factory,
+          read: { PREVIOUS_FACTORY: async () => previous },
+        }),
+      },
+    } as unknown as Bus;
+
+    return new LidoSDKVaultEntity({ bus, vaultAddress });
+  };
+
+  test('accepts the Dashboard created right after the vault', async () => {
+    const entity = makeEntity(at(3), zeroAddress);
+    await expect(entity.isDashboardCreatedByFactory(at(4))).resolves.toBe(true);
+  });
+
+  test('refuses the Dashboard of another vault', async () => {
+    const entity = makeEntity(at(1), zeroAddress);
+    await expect(entity.isDashboardCreatedByFactory(at(4))).resolves.toBe(
+      false,
+    );
+  });
+
+  test('does not look past the used nonces', async () => {
+    const entity = makeEntity(at(4), zeroAddress);
+    await expect(entity.isDashboardCreatedByFactory(at(5))).resolves.toBe(
+      false,
+    );
+  });
+
+  test('finds a pair created by the previous factory', async () => {
+    const entity = makeEntity(at(1, oldFactory), oldFactory);
+    await expect(
+      entity.isDashboardCreatedByFactory(at(2, oldFactory)),
+    ).resolves.toBe(true);
   });
 });
